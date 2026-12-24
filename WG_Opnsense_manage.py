@@ -1,36 +1,61 @@
-import requests, json, ipaddress, urllib3, argparse
-urllib3.disable_warnings()
+#!/usr/bin/env python3
+"""Manage WireGuard servers and clients on OPNsense through its REST API."""
+import argparse
+import ipaddress
+import json
+import os
+import sys
+
+import requests
+import urllib3
+
+TIMEOUT = 15
 
 
-def Getoverlappingnetworks(Realms, Realm):
-    overlapping = []
-    for entry in sum([item.split(",") for item in Realms], []):
-        network = ipaddress.ip_network(entry)
-        if network.overlaps(Realm):
-            overlapping.append(network)
-    return overlapping
+class OPNsenseError(Exception):
+    """Raised when the API cannot be reached or returns an error."""
 
-def Get_Servers():
-    r = requests.get(f'{opnsenseURL}/api/wireguard/server/searchServer/',auth=(APIkey, APIsecret), verify=False)
-    if r.status_code == 200:
-         return(json.dumps(r.json(), indent=4))
-    else:    
-        return(r.text)
 
-def Get_Server(ServerUUID):
-    r = requests.get(f'{opnsenseURL}/api/wireguard/server/getServer/{ServerUUID}',auth=(APIkey, APIsecret), verify=False)
-    if r.status_code == 200:
-         #print(json.dumps(r.json(), indent=4))
-         return (json.dumps(r.json(), indent=4))
-    else:    
-        print(r.text)
+class OPNsenseWG:
+    def __init__(self, target, key, secret, verify=False, timeout=TIMEOUT):
+        self.base = f"https://{target}/api/wireguard"
+        self.session = requests.Session()
+        self.session.auth = (key, secret)
+        self.session.verify = verify
+        self.timeout = timeout
 
-def Create_Server(ServerName, tunnelAddress, tunnelPort):
-    r = requests.get(f'{opnsenseURL}/api/wireguard/server/key_pair/',auth=(APIkey, APIsecret), verify=False)
-    if r.status_code == 200:
-        privkey = r.json()["privkey"]
-        pubkey = r.json()["privkey"]
-        createInstance = {
+    # ---------- HTTP helpers ----------
+    def _request(self, method, path, payload=None):
+        try:
+            r = self.session.request(
+                method, f"{self.base}/{path}", json=payload, timeout=self.timeout
+            )
+        except requests.RequestException as e:
+            raise OPNsenseError(f"Request failed: {e}") from e
+        if r.status_code != 200:
+            raise OPNsenseError(f"HTTP {r.status_code}: {r.text}")
+        try:
+            return r.json()
+        except ValueError:
+            return {"response": r.text}
+
+    def _get(self, path):
+        return self._request("GET", path)
+
+    def _post(self, path, payload=None):
+        return self._request("POST", path, {} if payload is None else payload)
+
+    # ---------- Servers ----------
+    def get_servers(self):
+        return self._get("server/searchServer/")
+
+    def get_server(self, uuid):
+        return self._get(f"server/getServer/{uuid}")
+
+    def create_server(self, name, tunnel_address, port):
+        _validate_network(tunnel_address)
+        keys = self._get("server/key_pair/")
+        server = {
             "server": {
                 "carp_depend_on": "",
                 "disableroutes": "0",
@@ -38,155 +63,161 @@ def Create_Server(ServerName, tunnelAddress, tunnelPort):
                 "enabled": "1",
                 "gateway": "",
                 "mtu": "",
-                "name": ServerName,
+                "name": name,
                 "peers": "",
-                "port": tunnelPort,
-                "privkey": privkey,
-                "pubkey": pubkey,
-                "tunneladdress": tunnelAddress
+                "port": str(port),
+                "privkey": keys["privkey"],
+                "pubkey": keys["pubkey"],
+                "tunneladdress": tunnel_address,
             }
         }
-    r = requests.post(f'{opnsenseURL}/api/wireguard/server/addServer/', data=json.dumps(createInstance),headers={'content-type': 'application/json'}, auth=(APIkey, APIsecret), verify=False)
-    if r.status_code == 200:
-        if r.json()["uuid"]:
-            print('{"uuid":"'+r.json()["uuid"]+'"}')
-        else:
-            print(r.text)
-    else:
-        print(r.text)
+        return self._post("server/addServer/", server)
 
-def Delete_Server(ServerUUID):
-    wireguardsServer = Get_Server(ServerUUID)
-    if wireguardsServer :
-        print(f'Server {ServerUUID} exist')
-        r = requests.post(f'{opnsenseURL}/api/wireguard/server/delServer/{ServerUUID}', auth=(APIkey, APIsecret), verify=False)
-        if r.status_code == 200:
-            print(r.text)
+    def delete_server(self, uuid):
+        self.get_server(uuid)  # raises if it does not exist
+        return self._post(f"server/delServer/{uuid}")
 
+    # ---------- Service ----------
+    def get_state(self):
+        return self._get("general/getStatus")
 
-def Get_Status_Service():
-    r = requests.get(f'{opnsenseURL}/api/wireguard/general/getStatus',auth=(APIkey, APIsecret), verify=False)
-    if r.status_code == 200:
-         return(json.dumps(r.json(), indent=4))
-    else:    
-        return(r.text)
-    r = requests.get(f'{opnsenseURL}/api/wireguard/service/showconf',auth=(APIkey, APIsecret), verify=False)
-    if r.status_code == 200:
-         return(json.dumps(r.json(), indent=4))
-    else:    
-        return(r.text)
+    def reconfigure(self):
+        return self._post("service/reconfigure")
 
-def Reconfigure():
-    r = requests.post(f'{opnsenseURL}/api/wireguard/service/reconfigure', data='{}',headers={'content-type': 'application/json'}, auth=(APIkey, APIsecret), verify=True)
-    print(r.text)
+    # ---------- Clients ----------
+    def get_clients(self):
+        return self._get("client/searchClient/")
 
-def Get_clients():
-    r = requests.get(f'{opnsenseURL}/api/wireguard/client/searchClient/',auth=(APIkey, APIsecret),verify=False)
-    if r.status_code == 200:
-        #print(json.dumps(r.json(), indent=4))
-        return (json.dumps(r.json(), indent=4))
-    else:
-        print(r.text)
+    def get_client(self, uuid):
+        return self._get(f"client/getClient/{uuid}")
 
-def Get_client(PeerUUID):
-    r = requests.get(f'{opnsenseURL}/api/wireguard/client/getClient/{PeerUUID}',auth=(APIkey, APIsecret),verify=False)
-    if r.status_code == 200:
-        #print(json.dumps(r.json(), indent=4))
-        return (json.dumps(r.json(), indent=4))
-    else:
-        print(r.text)
-
-def Create_client(PeerName, pubkey, tunnelAddress):
-    wireguardsClients = Get_clients()
-    wireguardsClients = json.loads(wireguardsClients)
-    if PeerName in [item["name"] for item in wireguardsClients["rows"]]:
-        print(f'Client {PeerName} name exists. This is OPNsense-wise valid, but not recommended. Make manual configuration in WebGUI if wanted.')
-    else:    
-        try:
-            tunnelNetwork=ipaddress.ip_network(tunnelAddress)
-            print(f'Tunnel Address {tunnelAddress} is valid.')
-        except:
-            print(f'Tunnel Address {tunnelAddress} is not valid.')
-
-        overlapping = Getoverlappingnetworks([client['tunneladdress'] for client in wireguardsClients["rows"]],tunnelNetwork)
+    def create_client(self, name, pubkey, tunnel_address):
+        network = _validate_network(tunnel_address)
+        rows = self.get_clients()["rows"]
+        if name in (c["name"] for c in rows):
+            raise OPNsenseError(
+                f"Client '{name}' already exists. Valid for OPNsense but not "
+                "recommended; use the WebGUI if intended."
+            )
+        overlapping = _overlapping_networks(
+            (c["tunneladdress"] for c in rows), network
+        )
         if overlapping:
-            print(f'Client Adress {tunnelNetwork} overlaps with existing tunnels. This is OPNsense-wise valid, but not recommended. Make manual configuration in WebGUI if wanted.')
-            exit
-        else:
-            createPeer = {
-                "client": {
-                    "enabled": '1',
-                    "name": PeerName,
-                    "pubkey": pubkey,
-                    "tunneladdress": tunnelAddress,
-                    "keepalive ": '25'
-                }
+            raise OPNsenseError(
+                f"Address {network} overlaps with existing tunnels "
+                f"({', '.join(map(str, overlapping))}). Use the WebGUI if intended."
+            )
+        client = {
+            "client": {
+                "enabled": "1",
+                "name": name,
+                "pubkey": pubkey,
+                "tunneladdress": tunnel_address,
+                "keepalive": "25",
             }
-            r = requests.post(f'{opnsenseURL}/api/wireguard/client/addClient/', data=json.dumps(createPeer),headers={'content-type': 'application/json'}, auth=(APIkey, APIsecret), verify=False)
-            if r.status_code == 200:
-                if r.json()["uuid"]:
-                    print('{"uuid":"'+r.json()["uuid"]+'"}')
-                else:
-                    print(r.text)
-            else:
-                print(r.text)
+        }
+        return self._post("client/addClient/", client)
 
-def Delete_client(PeerName,PeerUUID):
-    wireguardsClients = Get_client(PeerUUID)
-    wireguardsClients = json.loads(wireguardsClients)
-    if PeerName in wireguardsClients["client"]["name"]:
-        print(f'Client {PeerName} exists')
-        r = requests.post(f'{opnsenseURL}/api/wireguard/client/delClient/{PeerUUID}',auth=(APIkey, APIsecret), verify=False)
-        if r.status_code == 200:
-            print(r.text)
+    def delete_client(self, name, uuid):
+        client = self.get_client(uuid)["client"]
+        if client["name"] != name:
+            raise OPNsenseError(
+                f"Client UUID {uuid} is named '{client['name']}', not '{name}'."
+            )
+        return self._post(f"client/delClient/{uuid}")
 
-def Enable_client(ServerName,ServerUUID, PeerName, PeerUUID):
-    # get currently selected peers from server
-    wireguardsServer = Get_Server(ServerUUID)
-    wireguardsServer = json.loads(wireguardsServer)
-    wireguardsClients = Get_client(PeerUUID)
-    wireguardsClients = json.loads(wireguardsClients)
-    if ServerName in wireguardsServer["server"]["name"] and PeerName in wireguardsClients["client"]["name"]:
-        print(f'Client {PeerName} exists and Server {ServerName} exists')
-        ServerPeers = wireguardsServer['server']['peers']
-        selectedPeers = [peer for peer in ServerPeers if ServerPeers[peer]['selected']]
-        peersToSelect = ','.join(selectedPeers + [PeerUUID])
-        wireguardInstanceInfo = {'server': {'peers': peersToSelect}}
-        r = requests.post(f'{opnsenseURL}/api/wireguard/server/setServer/{ServerUUID}', data=json.dumps(wireguardInstanceInfo), headers={'content-type': 'application/json'}, auth=(APIkey, APIsecret), verify=False)
-        print(r.text)
-    else:
-        print(r.text)
+    def enable_client(self, server_name, server_uuid, peer_name, peer_uuid):
+        server = self.get_server(server_uuid)["server"]
+        client = self.get_client(peer_uuid)["client"]
+        if server["name"] != server_name:
+            raise OPNsenseError(f"Server UUID {server_uuid} is not '{server_name}'.")
+        if client["name"] != peer_name:
+            raise OPNsenseError(f"Client UUID {peer_uuid} is not '{peer_name}'.")
+        selected = [p for p, v in server["peers"].items() if v["selected"]]
+        if peer_uuid not in selected:
+            selected.append(peer_uuid)
+        return self._post(
+            f"server/setServer/{server_uuid}", {"server": {"peers": ",".join(selected)}}
+        )
 
 
-if __name__ == '__main__':
-    module_functions = {
-    'GetClients': Get_clients,
-    'CreateClient': Create_client,
-    'EnableClient': Enable_client,
-    'DeleteClient': Delete_client,
-    'GetServers': Get_Servers,
-    'CreateServer': Create_Server,
-    'DeleteServer': Delete_Server,
-    'GetState': Get_Status_Service
-    }
-
-    parser = argparse.ArgumentParser(add_help=True)
-    parser.add_argument('-t', '--target', help='Target IP or Domain OPNSense', type=str,required=True)
-    parser.add_argument('--key', help='https://docs.opnsense.org/development/how-tos/api.html', type=str,required=True)
-    parser.add_argument('--secret', help='https://docs.opnsense.org/development/how-tos/api.html', type=str,required=True)
-    parser.add_argument('-M', '--module',  choices=module_functions.keys(), help='Specify the module to execute')
-    parser.add_argument('-d', '--data', nargs='+', help='Additional data to pass to the specified module.')
-    args= parser.parse_args()
+def _validate_network(address):
+    try:
+        return ipaddress.ip_network(address, strict=False)
+    except ValueError as e:
+        raise OPNsenseError(f"Tunnel address '{address}' is not valid.") from e
 
 
+def _overlapping_networks(entries, network):
+    found = []
+    for entry in entries:
+        for part in filter(None, (p.strip() for p in entry.split(","))):
+            try:
+                other = ipaddress.ip_network(part, strict=False)
+            except ValueError:
+                continue
+            if other.version == network.version and other.overlaps(network):
+                found.append(other)
+    return found
 
-    APIkey=f'{args.key}'
-    APIsecret=f'{args.secret}'
-    opnsenseURL=f"https://{args.target}"
-    module = args.module
-    selected_function = module_functions.get(module, None)
-    if args.data:
-        selected_function(*args.data)
-    else:
-        print(selected_function())
 
+# CLI name -> (method name, number of required -d arguments)
+MODULES = {
+    "GetClients": ("get_clients", 0),
+    "CreateClient": ("create_client", 3),
+    "EnableClient": ("enable_client", 4),
+    "DeleteClient": ("delete_client", 2),
+    "GetServers": ("get_servers", 0),
+    "CreateServer": ("create_server", 3),
+    "DeleteServer": ("delete_server", 1),
+    "GetState": ("get_state", 0),
+    "Reconfigure": ("reconfigure", 0),
+}
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("-t", "--target", required=True, help="OPNsense IP or domain")
+    p.add_argument(
+        "--key",
+        default=os.environ.get("OPNSENSE_KEY"),
+        help="API key (or env OPNSENSE_KEY). See "
+        "https://docs.opnsense.org/development/how-tos/api.html",
+    )
+    p.add_argument(
+        "--secret",
+        default=os.environ.get("OPNSENSE_SECRET"),
+        help="API secret (or env OPNSENSE_SECRET; preferred, keeps it out of shell history)",
+    )
+    p.add_argument("-M", "--module", required=True, choices=MODULES, help="Module to run")
+    p.add_argument("-d", "-D", "--data", nargs="+", default=[], help="Module arguments")
+    p.add_argument(
+        "--verify-tls",
+        action="store_true",
+        help="Verify the TLS certificate (disabled by default: self-signed certs)",
+    )
+    args = p.parse_args(argv)
+    if not args.key or not args.secret:
+        p.error("--key/--secret (or OPNSENSE_KEY/OPNSENSE_SECRET) are required")
+    expected = MODULES[args.module][1]
+    if len(args.data) != expected:
+        p.error(f"{args.module} expects {expected} value(s) after -d, got {len(args.data)}")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if not args.verify_tls:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    api = OPNsenseWG(args.target, args.key, args.secret, verify=args.verify_tls)
+    try:
+        result = getattr(api, MODULES[args.module][0])(*args.data)
+    except OPNsenseError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=4))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
